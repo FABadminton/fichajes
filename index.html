@@ -340,7 +340,7 @@ tfoot td { font-weight: 700; background: var(--surface-2); }
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
   var TZ = 'Europe/Madrid';
-  var VERSION_APP = '2.1 (24-11-2026)';
+  var VERSION_APP = '2.2 (02-12-2026)';
   var ETQ = { ENTRADA: 'Entrada', SALIDA: 'Salida', PAUSA_INICIO: 'Inicio de pausa', PAUSA_FIN: 'Fin de pausa' };
   var BOTON = { ENTRADA: 'Fichar entrada', SALIDA: 'Fichar salida', PAUSA_INICIO: 'Empezar pausa', PAUSA_FIN: 'Volver de la pausa' };
   var ESTADO_TXT = { FUERA: 'Fuera de jornada', TRABAJANDO: 'Trabajando', PAUSA: 'En pausa' };
@@ -581,6 +581,13 @@ tfoot td { font-weight: 700; background: var(--surface-2); }
 
   var estadoInicial = null;
   function arrancar(r0) {
+    // Apertura instantánea con el último estado conocido; el servidor lo confirma por detrás
+    var g = !r0 && estadoGuardado();
+    if (g) {
+      est = g.r; cargadoEn = g.t; offset = g.r.ahora - g.t; usuario = g.r.usuario;
+      mostrar('app'); ir(rutaActual); actualizarPendientes(); precargar(); refrescarEstado();
+      return Promise.resolve();
+    }
     return (r0 ? Promise.resolve(r0) : api('estado')).then(function (r) {
       aplicarEstado(r); usuario = r.usuario; mostrar('app'); estadoInicial = r;
       ir(rutaActual);
@@ -605,12 +612,38 @@ tfoot td { font-weight: 700; background: var(--surface-2); }
   // FICHAR
   // =====================================================================
   var cargadoEn = 0, offset = 0, tipoPend = null, geo = null, geoProm = null;
-  function aplicarEstado(r) { est = r; cargadoEn = Date.now(); offset = r.ahora - Date.now(); }
+  function aplicarEstado(r) {
+    est = r; cargadoEn = Date.now(); offset = r.ahora - Date.now();
+    guardarLocal('fichajes-estado', JSON.stringify({ r: r, t: cargadoEn, tok: token }));
+  }
+  /** Último estado guardado en el móvil, si es de hoy y de esta sesión (para abrir «Fichar» sin esperar). */
+  function estadoGuardado() {
+    try {
+      var g = JSON.parse(leerLocal('fichajes-estado') || 'null');
+      if (!g || g.tok !== token || Date.now() - g.t > 12 * 3600000) return null;
+      var hoyMadrid = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(Date.now());
+      return g.r.hoy.fecha === hoyMadrid ? g : null;
+    } catch (e) { return null; }
+  }
+  var pendienteFichaje = false;
+  /** Pide el estado al servidor por detrás y repinta «Fichar» solo si ha cambiado algo. */
+  function refrescarEstado() {
+    if (pendienteFichaje) return;
+    api('estado').then(function (r) {
+      if (pendienteFichaje) return;
+      var antes = est ? est.estado + JSON.stringify(est.hoy.eventos) : '', ahora = r.estado + JSON.stringify(r.hoy.eventos);
+      aplicarEstado(r); usuario = r.usuario;
+      if (antes !== ahora && rutaActual === 'fichar' && !tipoPend && !$('#p-app').hidden) pintarFichar($('#vista'), r);
+    }).catch(function () {});
+  }
 
   function vFichar(v) {
-    var pet = estadoInicial ? Promise.resolve(estadoInicial) : api('estado'); estadoInicial = null;
-    return pet.then(function (r) {
-      aplicarEstado(r);
+    if (estadoInicial) { var r0 = estadoInicial; estadoInicial = null; pintarFichar(v, r0); return Promise.resolve(); }
+    if (est) { pintarFichar(v, est); refrescarEstado(); return Promise.resolve(); }
+    return api('estado').then(function (r) { aplicarEstado(r); pintarFichar(v, r); });
+  }
+  function pintarFichar(v, r) {
+    {
       v.innerHTML =
         '<div class="panel">' +
           '<span class="chip ' + r.estado + '">' + ESTADO_TXT[r.estado] + '</span>' +
@@ -618,7 +651,8 @@ tfoot td { font-weight: 700; background: var(--surface-2); }
           '<div class="ayuda">' + (r.hoy.ausencias.length ? 'Hoy: ' + esc(r.hoy.ausencias.join(', ')) : r.hoy.horarioTxt ? 'Tu horario hoy: ' + esc(r.hoy.horarioTxt.replace(/,/g, ' y ')) : 'Hoy no tienes horario asignado') + '</div>' +
           '<div class="contadores"><div class="contador"><span>Trabajado hoy</span><b class="num" id="c-trab"></b></div><div class="contador"><span>En pausa</span><b class="num" id="c-pausa"></b></div></div>' +
           '<div class="acciones" id="acciones">' + r.permitidos.map(function (t, i) {
-            return '<button type="button" class="btn grande ' + (i === 0 ? 'prim ' + t : 'sec') + '" data-tipo="' + t + '">' + BOTON[t] + '</button>'; }).join('') + '</div>' +
+            return '<button type="button" class="btn grande ' + (i === 0 ? 'prim ' + t : 'sec') + '" data-tipo="' + t + '"' + (pendienteFichaje ? ' disabled' : '') + '>' + BOTON[t] + '</button>'; }).join('') + '</div>' +
+          (pendienteFichaje ? '<p class="ayuda" style="margin:0;text-align:center">Confirmando con el servidor…</p>' : '') +
           '<div class="confirmar" id="confirmar" hidden>' +
             '<p id="conf-txt"></p>' +
             '<div class="campo"><label for="comentario">Comentario <span class="ayuda">(opcional)</span></label><textarea id="comentario" maxlength="300" placeholder="Ej.: entrenamiento en el CTD de Huelva"></textarea></div>' +
@@ -630,6 +664,7 @@ tfoot td { font-weight: 700; background: var(--surface-2); }
         '<h2>Registros de hoy</h2>' +
         '<ul class="linea">' + (r.hoy.eventos.length ? r.hoy.eventos.map(function (e) {
           return '<li><span class="h num">' + e.hora.slice(0, 5) + '</span><span>' + ETQ[e.tipo] + (e.origen === 'CORRECCION' ? ' <span class="tag">corregido</span>' : '') +
+            (e.pendiente ? ' <span class="tag" style="background:var(--pause-soft);color:var(--pause)">confirmando…</span>' : '') +
             (e.geo ? ' <span class="tag">con ubicación</span>' : '') + '</span>' + (e.comentario ? '<span class="com">' + esc(e.comentario) + '</span>' : '') + '</li>';
         }).join('') : '<li style="display:block" class="vacio">Todavía no has fichado hoy.</li>') + '</ul>' +
         '<p class="ayuda">La hora la registra el servidor de la Federación, no tu móvil. Al fichar se guarda tu ubicación en ese momento, nunca de forma continua. Si te equivocas, pide una corrección desde «Mi calendario».</p>';
@@ -638,7 +673,7 @@ tfoot td { font-weight: 700; background: var(--surface-2); }
       $('#conf-si').onclick = confirmarFichaje;
       tic();
       precalentarGeo();
-    });
+    }
   }
   function pedirConfirmacion(tipo) {
     tipoPend = tipo; $('#acciones').hidden = true; $('#confirmar').hidden = false; $('#comentario').value = '';
@@ -673,20 +708,38 @@ tfoot td { font-weight: 700; background: var(--surface-2); }
       } catch (e) { clearTimeout(fin); sinGeo('Ubicación no disponible'); }
     });
   }
+  var TRAS_C = { ENTRADA: 'TRABAJANDO', SALIDA: 'FUERA', PAUSA_INICIO: 'PAUSA', PAUSA_FIN: 'TRABAJANDO' };
+  var PERM_C = { FUERA: ['ENTRADA'], TRABAJANDO: ['PAUSA_INICIO', 'SALIDA'], PAUSA: ['PAUSA_FIN'] };
+  /** La pantalla cambia al instante; la hora oficial la pone el servidor al confirmar. Si falla, se deshace. */
   function confirmarFichaje() {
-    var b = $('#conf-si'); if (b.disabled) return; b.disabled = true; var txtB = b.textContent; b.textContent = 'Registrando…';
+    var b = $('#conf-si'); if (b.disabled || pendienteFichaje) return; b.disabled = true;
     var tipo = tipoPend, com = $('#comentario').value;
+    var previo = { est: est, cargadoEn: cargadoEn, offset: offset };
+    var ahoraSrv = Date.now() + offset, extra = Date.now() - cargadoEn, opt = JSON.parse(JSON.stringify(est));
+    if (est.estado === 'TRABAJANDO') opt.hoy.trabajadoMs += extra; else if (est.estado === 'PAUSA') opt.hoy.pausaMs += extra;
+    opt.estado = TRAS_C[tipo]; opt.permitidos = PERM_C[opt.estado]; opt.ahora = ahoraSrv; opt.aviso = '';
+    opt.hoy.eventos.push({ id: 'pendiente', tipo: tipo, hora: fH.format(ahoraSrv), origen: 'APP', comentario: com, geo: null, pendiente: true });
+    pendienteFichaje = true; tipoPend = null;
+    est = opt; cargadoEn = Date.now(); offset = opt.ahora - Date.now();
+    if (rutaActual === 'fichar') pintarFichar($('#vista'), opt);
+    try { if (navigator.vibrate) navigator.vibrate(40); } catch (e) {}
     // Como mucho 4 s más esperando al GPS: después se ficha igualmente (sin ubicación si no ha llegado).
     Promise.race([geoProm || Promise.resolve(), new Promise(function (ok) { setTimeout(ok, 4000); })]).then(function () {
       var meta = { comentario: com, dispositivo: navigator.userAgent };
       if (geo && !geo.error) meta.geo = geo; else meta.geoError = geo ? geo.error : 'SIN DATOS';
       return api('fichar', tipo, meta);
     }).then(function (r) {
+      pendienteFichaje = false;
       var u = r.hoy.eventos[r.hoy.eventos.length - 1];
       toast(ETQ[u.tipo] + ' registrada a las ' + u.hora);
-      try { if (navigator.vibrate) navigator.vibrate(40); } catch (e) {}
-      tipoPend = null; aplicarEstado(r); estadoInicial = r; ir('fichar');
-    }).catch(function (e) { fallo(e); b.disabled = false; b.textContent = txtB; });
+      aplicarEstado(r);
+      if (rutaActual === 'fichar' && !tipoPend) pintarFichar($('#vista'), r);
+    }).catch(function (e) {
+      pendienteFichaje = false;
+      est = previo.est; cargadoEn = previo.cargadoEn; offset = previo.offset;
+      if (rutaActual === 'fichar') pintarFichar($('#vista'), est);
+      if (e && e.message !== 'silencio') toast('No se ha registrado el fichaje: ' + e.message + ' Vuelve a intentarlo.');
+    });
   }
   function tic() {
     var r = $('#reloj'); if (!r || !est) return;
